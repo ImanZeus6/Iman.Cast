@@ -1,30 +1,34 @@
+
 package com.imancast.app
 
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
 import android.media.projection.MediaProjectionManager
 import android.os.Bundle
 import android.view.Gravity
 import android.view.ViewGroup
+import android.util.TypedValue
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
-import android.graphics.Color
-import android.graphics.Typeface
-import android.util.TypedValue
+import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
 
-class MainActivity : Activity() {
+class MainActivity : ComponentActivity() {
 
     private lateinit var statusText: TextView
     private lateinit var projectionManager: MediaProjectionManager
 
     private val screenCaptureLauncher =
         registerForActivityResult(
-            androidx.activity.result.contract.ActivityResultContracts
-                .StartActivityForResult()
+            ActivityResultContracts.StartActivityForResult()
         ) { result ->
 
-            if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            if (result.resultCode == Activity.RESULT_OK &&
+                result.data != null
+            ) {
                 val serviceIntent = Intent(
                     this,
                     CastService::class.java
@@ -45,7 +49,8 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
 
         projectionManager =
-            getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            getSystemService(MEDIA_PROJECTION_SERVICE)
+                    as MediaProjectionManager
 
         buildScreen()
     }
@@ -85,14 +90,18 @@ class MainActivity : Activity() {
         }
 
         val sendButton = makeButton("ارسال تصویر این گوشی")
+
         sendButton.setOnClickListener {
             statusText.text = "در انتظار اجازه ضبط صفحه..."
+
             screenCaptureLauncher.launch(
                 projectionManager.createScreenCaptureIntent()
             )
         }
 
-        val receiveButton = makeButton("دریافت تصویر از گوشی دیگر")
+        val receiveButton =
+            makeButton("دریافت تصویر از گوشی دیگر")
+
         receiveButton.setOnClickListener {
             val serviceIntent = Intent(
                 this,
@@ -125,7 +134,9 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun marginParams(bottom: Int = 0): LinearLayout.LayoutParams {
+    private fun marginParams(
+        bottom: Int = 0
+    ): LinearLayout.LayoutParams {
         return LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
@@ -134,8 +145,11 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun dp(value: Int): Int =
-        (value * resources.displayMetrics.density).toInt()
+    private fun dp(value: Int): Int {
+        return (
+            value * resources.displayMetrics.density
+        ).toInt()
+    }
 
     companion object {
         const val ACTION_START_SENDER =
@@ -144,7 +158,10 @@ class MainActivity : Activity() {
         const val ACTION_START_RECEIVER =
             "com.imancast.app.action.START_RECEIVER"
 
-        const val EXTRA_RESULT_CODE = "projection_result_code"
-        const val EXTRA_RESULT_DATA = "projection_result_data"
+        const val EXTRA_RESULT_CODE =
+            "projection_result_code"
+
+        const val EXTRA_RESULT_DATA =
+            "projection_result_data"
     }
 }
