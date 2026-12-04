@@ -20,6 +20,7 @@ android {
         release {
             isMinifyEnabled = false
         }
+
         debug {
             isMinifyEnabled = false
         }
@@ -33,6 +34,10 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+
+    buildFeatures {
+        buildConfig = true
+    }
 }
 
 dependencies {
@@ -41,6 +46,6 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.10.0")
     implementation("com.google.android.material:material:1.12.0")
 
-    // Real-time video and audio transport
-    implementation("io.github.webrtc-sdk:android:125.6422.07")
+    // WebRTC real-time video and audio engine
+    implementation("io.github.webrtc-sdk:android:150.7871.09")
 }
