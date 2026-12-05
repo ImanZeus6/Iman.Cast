@@ -9,27 +9,15 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.graphics.PixelFormat
-import android.hardware.display.DisplayManager
-import android.hardware.display.VirtualDisplay
-import android.media.ImageReader
-import android.media.projection.MediaProjection
-import android.media.projection.MediaProjectionManager
 import android.os.Build
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
-import android.util.DisplayMetrics
-import android.view.WindowManager
+import org.webrtc.VideoTrack
 
 class CastService : Service() {
 
     companion object {
-        const val ACTION_STOP =
-            "com.imancast.app.action.STOP"
-
-        const val ACTION_STATUS =
-            "com.imancast.app.action.STATUS"
+        const val ACTION_STOP = "com.imancast.app.action.STOP"
+        const val ACTION_STATUS = "com.imancast.app.action.STATUS"
 
         const val EXTRA_ACTIVE = "capture_active"
         const val EXTRA_MESSAGE = "capture_message"
@@ -38,23 +26,9 @@ class CastService : Service() {
         private const val NOTIFICATION_ID = 1001
     }
 
-    private var projection: MediaProjection? = null
-    private var virtualDisplay: VirtualDisplay? = null
-    private var imageReader: ImageReader? = null
+    private var screenCapture: WebRtcScreenCapture? = null
+    private var screenTrack: VideoTrack? = null
     private var isCapturing = false
-    private var isReleasing = false
-
-    private val handler = Handler(Looper.getMainLooper())
-
-    private val projectionCallback =
-        object : MediaProjection.Callback() {
-            override fun onStop() {
-                releaseCapture()
-                notifyStatus(false, "ضبط صفحه توسط اندروید متوقف شد")
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-            }
-        }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -70,18 +44,14 @@ class CastService : Service() {
     ): Int {
 
         when (intent?.action) {
-            ACTION_STOP -> {
-                stopCapture()
-            }
+            ACTION_STOP -> stopCapture()
 
             MainActivity.ACTION_START_SENDER -> {
-                if (isCapturing) {
-                    updateNotification("ضبط صفحه فعال است")
+                if (!isCapturing) {
+                    startCapture(intent)
+                } else {
                     notifyStatus(true, "ضبط صفحه فعال است")
-                    return START_NOT_STICKY
                 }
-
-                startCapture(intent)
             }
 
             else -> stopSelf()
@@ -97,7 +67,7 @@ class CastService : Service() {
                 0
             )
 
-            val resultData =
+            val permissionData =
                 if (Build.VERSION.SDK_INT >= 33) {
                     intent.getParcelableExtra(
                         MainActivity.EXTRA_RESULT_DATA,
@@ -110,47 +80,52 @@ class CastService : Service() {
                     )
                 }
 
-            if (resultCode != android.app.Activity.RESULT_OK ||
-                resultData == null
+            if (
+                resultCode != android.app.Activity.RESULT_OK ||
+                permissionData == null
             ) {
-                notifyStatus(false, "اطلاعات مجوز ضبط معتبر نیست")
-                stopSelf()
-                return
+                throw IllegalStateException(
+                    "مجوز ضبط صفحه معتبر نیست"
+                )
             }
 
             startForegroundSafely()
 
-            val manager = getSystemService(
-                Context.MEDIA_PROJECTION_SERVICE
-            ) as MediaProjectionManager
-
-            projection = manager.getMediaProjection(
-                resultCode,
-                resultData
-            )
-
-            val activeProjection = projection
-                ?: throw IllegalStateException(
-                    "MediaProjection ساخته نشد"
+            val capture = WebRtcScreenCapture(
+                applicationContext
+            ) {
+                stopCapture()
+                notifyStatus(
+                    false,
+                    "ضبط صفحه توسط اندروید متوقف شد"
                 )
+            }
 
-            activeProjection.registerCallback(
-                projectionCallback,
-                handler
-            )
+            screenCapture = capture
 
-            startScreenCapture(activeProjection)
+            capture.start(permissionData) { track ->
+                screenTrack = track
+            }
 
             isCapturing = true
-            updateNotification("ضبط صفحه فعال است")
-            notifyStatus(true, "ضبط صفحه با موفقیت شروع شد")
 
-        } catch (e: Exception) {
-            releaseCapture()
+            updateNotification(
+                "موتور ضبط تصویر WebRTC فعال است"
+            )
+
+            notifyStatus(
+                true,
+                "ضبط تصویر WebRTC شروع شد"
+            )
+
+        } catch (error: Exception) {
+            stopCapture()
+
             notifyStatus(
                 false,
-                "خطا در شروع ضبط: ${e.message ?: "خطای نامشخص"}"
+                "خطا در شروع ضبط: ${error.message}"
             )
+
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
@@ -158,10 +133,10 @@ class CastService : Service() {
 
     private fun startForegroundSafely() {
         val notification = createNotification(
-            "در حال آماده‌سازی ضبط صفحه"
+            "در حال آماده‌سازی موتور تصویر"
         )
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= 29) {
             startForeground(
                 NOTIFICATION_ID,
                 notification,
@@ -175,68 +150,29 @@ class CastService : Service() {
         }
     }
 
-    private fun startScreenCapture(
-        activeProjection: MediaProjection
-    ) {
-        val metrics = getScreenMetrics()
-
-        imageReader = ImageReader.newInstance(
-            metrics.widthPixels,
-            metrics.heightPixels,
-            PixelFormat.RGBA_8888,
-            3
-        )
-
-        imageReader?.setOnImageAvailableListener(
-            { reader ->
-                try {
-                    reader.acquireLatestImage()?.close()
-                } catch (_: Exception) {
-                }
-            },
-            handler
-        )
-
-        virtualDisplay = activeProjection.createVirtualDisplay(
-            "IMAN-Cast",
-            metrics.widthPixels,
-            metrics.heightPixels,
-            metrics.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader?.surface,
-            null,
-            handler
-        )
-
-        if (virtualDisplay == null) {
-            throw IllegalStateException(
-                "ساخت نمایشگر مجازی ناموفق بود"
-            )
-        }
-    }
-
-    private fun getScreenMetrics(): DisplayMetrics {
-        val metrics = DisplayMetrics()
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val wm = getSystemService(WindowManager::class.java)
-            val bounds = wm.currentWindowMetrics.bounds
-
-            metrics.widthPixels = bounds.width()
-            metrics.heightPixels = bounds.height()
-            metrics.densityDpi =
-                resources.displayMetrics.densityDpi
-        } else {
-            @Suppress("DEPRECATION")
-            val wm = getSystemService(
-                Context.WINDOW_SERVICE
-            ) as WindowManager
-
-            @Suppress("DEPRECATION")
-            wm.defaultDisplay.getRealMetrics(metrics)
+    private fun stopCapture() {
+        if (!isCapturing && screenCapture == null) {
+            return
         }
 
-        return metrics
+        isCapturing = false
+
+        screenTrack = null
+
+        try {
+            screenCapture?.stop()
+        } catch (_: Exception) {
+        }
+
+        screenCapture = null
+
+        notifyStatus(
+            false,
+            "ضبط صفحه متوقف شد"
+        )
+
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     private fun notifyStatus(
@@ -253,14 +189,14 @@ class CastService : Service() {
     }
 
     private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (Build.VERSION.SDK_INT >= 26) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 "IMAN Cast",
                 NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "وضعیت ضبط صفحه"
-            }
+            )
+
+            channel.description = "وضعیت اشتراک‌گذاری تصویر"
 
             getSystemService(
                 NotificationManager::class.java
@@ -271,6 +207,7 @@ class CastService : Service() {
     private fun createNotification(
         message: String
     ): Notification {
+
         val openIntent = Intent(
             this,
             MainActivity::class.java
@@ -300,7 +237,7 @@ class CastService : Service() {
         )
 
         val builder =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (Build.VERSION.SDK_INT >= 26) {
                 Notification.Builder(this, CHANNEL_ID)
             } else {
                 @Suppress("DEPRECATION")
@@ -317,7 +254,7 @@ class CastService : Service() {
             .setOngoing(true)
             .addAction(
                 android.R.drawable.ic_media_pause,
-                "توقف ضبط",
+                "توقف",
                 stopPendingIntent
             )
             .build()
@@ -332,39 +269,16 @@ class CastService : Service() {
         )
     }
 
-    private fun stopCapture() {
-        releaseCapture()
-        notifyStatus(false, "ضبط صفحه متوقف شد")
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
-    }
-
-    private fun releaseCapture() {
-        if (isReleasing) return
-        isReleasing = true
-        isCapturing = false
-
-        virtualDisplay?.release()
-        virtualDisplay = null
-
-        imageReader?.setOnImageAvailableListener(null, null)
-        imageReader?.close()
-        imageReader = null
-
-        projection?.let {
-            try {
-                it.unregisterCallback(projectionCallback)
-                it.stop()
-            } catch (_: Exception) {
-            }
+    override fun onDestroy() {
+        try {
+            screenCapture?.stop()
+        } catch (_: Exception) {
         }
 
-        projection = null
-        isReleasing = false
-    }
+        screenCapture = null
+        screenTrack = null
+        isCapturing = false
 
-    override fun onDestroy() {
-        releaseCapture()
         super.onDestroy()
     }
 }
