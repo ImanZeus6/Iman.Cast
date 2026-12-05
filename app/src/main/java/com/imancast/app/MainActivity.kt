@@ -2,11 +2,14 @@
 package com.imancast.app
 
 import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
-import android.content.SharedPreferences
+import android.content.IntentFilter
 import android.graphics.Color
 import android.graphics.Typeface
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.view.ViewGroup
@@ -23,7 +26,25 @@ class MainActivity : ComponentActivity() {
     private lateinit var sendButton: Button
     private lateinit var stopButton: Button
     private lateinit var projectionManager: MediaProjectionManager
-    private lateinit var preferences: SharedPreferences
+
+    private var receiverRegistered = false
+
+    private val statusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != CastService.ACTION_STATUS) return
+
+            val active = intent.getBooleanExtra(
+                CastService.EXTRA_ACTIVE,
+                false
+            )
+
+            val message = intent.getStringExtra(
+                CastService.EXTRA_MESSAGE
+            ) ?: "وضعیت نامشخص"
+
+            updateUi(active, message)
+        }
+    }
 
     private val screenCaptureLauncher =
         registerForActivityResult(
@@ -44,42 +65,55 @@ class MainActivity : ComponentActivity() {
 
                 try {
                     startForegroundService(serviceIntent)
-
-                    preferences.edit()
-                        .putBoolean(KEY_CAPTURE_ACTIVE, true)
-                        .apply()
-
-                    showCaptureActive()
-
+                    statusText.text = "در حال شروع سرویس ضبط صفحه..."
+                    sendButton.isEnabled = false
                 } catch (e: Exception) {
-                    preferences.edit()
-                        .putBoolean(KEY_CAPTURE_ACTIVE, false)
-                        .apply()
-
-                    showCaptureStopped(
-                        "شروع سرویس ناموفق بود: ${e.message}"
+                    updateUi(
+                        false,
+                        "خطا در شروع سرویس: ${e.message}"
                     )
                 }
-
             } else {
-                showCaptureStopped("اجازه ضبط صفحه داده نشد.")
+                updateUi(false, "اجازه ضبط صفحه داده نشد.")
             }
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        preferences = getSharedPreferences(
-            PREFS_NAME,
-            MODE_PRIVATE
-        )
-
         projectionManager =
             getSystemService(MEDIA_PROJECTION_SERVICE)
                     as MediaProjectionManager
 
         buildScreen()
-        refreshScreen()
+    }
+
+    override fun onStart() {
+        super.onStart()
+
+        val filter = IntentFilter(CastService.ACTION_STATUS)
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(
+                statusReceiver,
+                filter,
+                Context.RECEIVER_NOT_EXPORTED
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(statusReceiver, filter)
+        }
+
+        receiverRegistered = true
+    }
+
+    override fun onStop() {
+        if (receiverRegistered) {
+            unregisterReceiver(statusReceiver)
+            receiverRegistered = false
+        }
+
+        super.onStop()
     }
 
     private fun buildScreen() {
@@ -110,8 +144,8 @@ class MainActivity : ComponentActivity() {
         }
 
         statusText = TextView(this).apply {
-            text = "وضعیت در حال بررسی است..."
-            setTextColor(Color.rgb(120, 210, 170))
+            text = "آماده شروع"
+            setTextColor(Color.LTGRAY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             gravity = Gravity.CENTER
         }
@@ -120,16 +154,6 @@ class MainActivity : ComponentActivity() {
         stopButton = makeButton("توقف ضبط صفحه")
 
         sendButton.setOnClickListener {
-            val active = preferences.getBoolean(
-                KEY_CAPTURE_ACTIVE,
-                false
-            )
-
-            if (active) {
-                statusText.text = "ضبط قبلاً فعال شده است."
-                return@setOnClickListener
-            }
-
             statusText.text = "منتظر تأیید اجازه ضبط صفحه..."
 
             screenCaptureLauncher.launch(
@@ -147,15 +171,12 @@ class MainActivity : ComponentActivity() {
 
             try {
                 startService(stopIntent)
-            } catch (_: Exception) {
-                // The service may already be stopped.
+                statusText.text = "درخواست توقف ارسال شد..."
+                stopButton.isEnabled = false
+            } catch (e: Exception) {
+                statusText.text =
+                    "خطا در توقف سرویس: ${e.message}"
             }
-
-            preferences.edit()
-                .putBoolean(KEY_CAPTURE_ACTIVE, false)
-                .apply()
-
-            showCaptureStopped("ضبط صفحه متوقف شد.")
         }
 
         root.addView(title, marginParams(bottom = 8))
@@ -165,44 +186,28 @@ class MainActivity : ComponentActivity() {
         root.addView(statusText, marginParams())
 
         setContentView(root)
+
+        updateUi(false, "برای شروع، ارسال تصویر را انتخاب کن.")
     }
 
-    private fun refreshScreen() {
-        val active = preferences.getBoolean(
-            KEY_CAPTURE_ACTIVE,
-            false
-        )
-
-        if (active) {
-            showCaptureActive()
-        } else {
-            showCaptureStopped(
-                "برای شروع، ارسال تصویر را انتخاب کن."
-            )
-        }
-    }
-
-    private fun showCaptureActive() {
-        statusText.text =
-            "درخواست شروع ضبط ثبت شد. وضعیت سرویس را بررسی کن."
-
-        statusText.setTextColor(
-            Color.rgb(120, 210, 170)
-        )
-
-        sendButton.isEnabled = false
-        stopButton.isEnabled = true
-    }
-
-    private fun showCaptureStopped(message: String) {
+    private fun updateUi(
+        active: Boolean,
+        message: String
+    ) {
         statusText.text = message
 
-        statusText.setTextColor(
-            Color.rgb(255, 190, 120)
-        )
+        if (active) {
+            statusText.setTextColor(
+                Color.rgb(120, 210, 170)
+            )
+        } else {
+            statusText.setTextColor(
+                Color.rgb(255, 190, 120)
+            )
+        }
 
-        sendButton.isEnabled = true
-        stopButton.isEnabled = false
+        sendButton.isEnabled = !active
+        stopButton.isEnabled = active
     }
 
     private fun makeButton(label: String): Button {
@@ -245,8 +250,5 @@ class MainActivity : ComponentActivity() {
 
         const val EXTRA_RESULT_DATA =
             "projection_result_data"
-
-        private const val PREFS_NAME = "iman_cast_preferences"
-        private const val KEY_CAPTURE_ACTIVE = "capture_active"
     }
 }
