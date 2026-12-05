@@ -28,6 +28,9 @@ class WebRtcPeerSession(
     @Volatile
     private var remoteDescriptionReady = false
 
+    @Volatile
+    private var stopped = false
+
     @Synchronized
     fun startSender(
         videoTrack: VideoTrack,
@@ -38,29 +41,34 @@ class WebRtcPeerSession(
             return
         }
 
+        stopped = false
         senderMode = true
         remoteDescriptionReady = false
-        pendingIceCandidates.clear()
 
-        if (!createPeerConnection()) {
-            return
+        synchronized(pendingIceCandidates) {
+            pendingIceCandidates.clear()
         }
 
+        if (!createPeerConnection()) return
+
         try {
-            peerConnection!!.addTrack(
+            peerConnection?.addTrack(
                 videoTrack,
                 listOf("IMAN_CAST_STREAM")
+            ) ?: throw IllegalStateException(
+                "PeerConnection در دسترس نیست"
             )
         } catch (error: Exception) {
-            onStatus("افزودن تصویر به WebRTC ناموفق بود: ${error.message}")
+            onStatus(
+                "افزودن تصویر به WebRTC ناموفق بود: ${error.message}"
+            )
             stop()
             return
         }
 
         signaling = createSignaling()
 
-        onStatus("سرور محلی آماده اتصال است")
-
+        onStatus("در حال راه‌اندازی سرور ارتباط محلی...")
         signaling?.startServer(port)
     }
 
@@ -74,24 +82,27 @@ class WebRtcPeerSession(
             return
         }
 
+        stopped = false
         senderMode = false
         remoteDescriptionReady = false
-        pendingIceCandidates.clear()
 
-        if (!createPeerConnection()) {
-            return
+        synchronized(pendingIceCandidates) {
+            pendingIceCandidates.clear()
         }
+
+        if (!createPeerConnection()) return
 
         signaling = createSignaling()
 
         onStatus("در حال اتصال به گوشی فرستنده...")
-
         signaling?.connect(host.trim(), port)
     }
 
     private fun createSignaling(): LanSignaling {
         return LanSignaling(
             onConnected = {
+                if (stopped) return@LanSignaling
+
                 onStatus("ارتباط شبکه برقرار شد")
 
                 if (senderMode) {
@@ -99,13 +110,26 @@ class WebRtcPeerSession(
                 }
             },
             onMessage = { message ->
-                handleSignalingMessage(message)
+                if (!stopped) {
+                    handleSignalingMessage(message)
+                }
             },
             onDisconnected = {
-                onStatus("ارتباط شبکه قطع شد")
+                if (!stopped) {
+                    onStatus("ارتباط شبکه قطع شد")
+                }
             },
             onError = { error ->
-                onStatus(error)
+                if (!stopped) {
+                    onStatus(error)
+                }
+            },
+            onListening = {
+                if (!stopped && senderMode) {
+                    onStatus(
+                        "سرور واقعاً آماده است؛ منتظر اتصال گوشی گیرنده..."
+                    )
+                }
             }
         )
     }
@@ -120,13 +144,44 @@ class WebRtcPeerSession(
                 override fun onSignalingChange(
                     state: PeerConnection.SignalingState
                 ) {
-                    onStatus("وضعیت سیگنالینگ: $state")
+                    if (!stopped) {
+                        onStatus("وضعیت سیگنالینگ: $state")
+                    }
                 }
 
                 override fun onIceConnectionChange(
                     state: PeerConnection.IceConnectionState
                 ) {
-                    onStatus("وضعیت اتصال رسانه: $state")
+                    if (stopped) return
+
+                    when (state) {
+                        PeerConnection.IceConnectionState.CONNECTED,
+                        PeerConnection.IceConnectionState.COMPLETED -> {
+                            onStatus("اتصال رسانه برقرار شد")
+                        }
+
+                        PeerConnection.IceConnectionState.CHECKING -> {
+                            onStatus("در حال برقراری مسیر تصویر...")
+                        }
+
+                        PeerConnection.IceConnectionState.FAILED -> {
+                            onStatus(
+                                "اتصال رسانه ناموفق بود؛ شبکه دو گوشی را بررسی کن"
+                            )
+                        }
+
+                        PeerConnection.IceConnectionState.DISCONNECTED -> {
+                            onStatus("ارتباط رسانه قطع شده است")
+                        }
+
+                        PeerConnection.IceConnectionState.CLOSED -> {
+                            onStatus("ارتباط رسانه بسته شد")
+                        }
+
+                        else -> {
+                            onStatus("وضعیت اتصال رسانه: $state")
+                        }
+                    }
                 }
 
                 override fun onIceConnectionReceivingChange(
@@ -142,13 +197,17 @@ class WebRtcPeerSession(
                 override fun onIceCandidate(
                     candidate: IceCandidate
                 ) {
+                    if (stopped) return
+
                     val message = JSONObject()
                         .put("type", "ice")
                         .put("sdpMid", candidate.sdpMid)
                         .put("sdpMLineIndex", candidate.sdpMLineIndex)
                         .put("candidate", candidate.sdp)
 
-                    signaling?.sendMessage(message)
+                    if (signaling?.sendMessage(message) != true) {
+                        onStatus("ارسال مسیر شبکه ناموفق بود")
+                    }
                 }
 
                 override fun onIceCandidatesRemoved(
@@ -157,6 +216,8 @@ class WebRtcPeerSession(
                 }
 
                 override fun onAddStream(stream: MediaStream) {
+                    if (stopped) return
+
                     stream.videoTracks.firstOrNull()?.let {
                         onRemoteVideo(it)
                     }
@@ -177,6 +238,8 @@ class WebRtcPeerSession(
                     receiver: RtpReceiver,
                     mediaStreams: Array<MediaStream>
                 ) {
+                    if (stopped) return
+
                     val track = receiver.track()
 
                     if (track is VideoTrack) {
@@ -198,7 +261,9 @@ class WebRtcPeerSession(
             }
 
         } catch (error: Exception) {
-            onStatus("خطای ساخت موتور WebRTC: ${error.message}")
+            onStatus(
+                "خطای ساخت موتور WebRTC: ${error.message}"
+            )
             false
         }
     }
@@ -212,6 +277,8 @@ class WebRtcPeerSession(
                 override fun onCreateSuccess(
                     description: SessionDescription
                 ) {
+                    if (stopped) return
+
                     connection.setLocalDescription(
                         object : SdpObserver {
 
@@ -223,7 +290,9 @@ class WebRtcPeerSession(
                             }
 
                             override fun onSetFailure(error: String) {
-                                onStatus("ثبت Offer ناموفق بود: $error")
+                                onStatus(
+                                    "ثبت Offer ناموفق بود: $error"
+                                )
                             }
 
                             override fun onCreateSuccess(
@@ -261,6 +330,8 @@ class WebRtcPeerSession(
                 override fun onCreateSuccess(
                     description: SessionDescription
                 ) {
+                    if (stopped) return
+
                     connection.setLocalDescription(
                         object : SdpObserver {
 
@@ -272,7 +343,9 @@ class WebRtcPeerSession(
                             }
 
                             override fun onSetFailure(error: String) {
-                                onStatus("ثبت Answer ناموفق بود: $error")
+                                onStatus(
+                                    "ثبت Answer ناموفق بود: $error"
+                                )
                             }
 
                             override fun onCreateSuccess(
@@ -305,12 +378,14 @@ class WebRtcPeerSession(
         type: String,
         sdp: String
     ) {
+        if (stopped) return
+
         val message = JSONObject()
             .put("type", type)
             .put("sdp", sdp)
 
         if (signaling?.sendMessage(message) == true) {
-            onStatus("$type ارسال شد")
+            onStatus("$type با موفقیت ارسال شد")
         } else {
             onStatus("ارسال $type ناموفق بود")
         }
@@ -319,6 +394,8 @@ class WebRtcPeerSession(
     private fun handleSignalingMessage(
         message: JSONObject
     ) {
+        if (stopped) return
+
         when (message.optString("type")) {
 
             "offer" -> {
@@ -385,6 +462,8 @@ class WebRtcPeerSession(
             object : SdpObserver {
 
                 override fun onSetSuccess() {
+                    if (stopped) return
+
                     synchronized(pendingIceCandidates) {
                         remoteDescriptionReady = true
 
@@ -399,7 +478,9 @@ class WebRtcPeerSession(
                 }
 
                 override fun onSetFailure(error: String) {
-                    onStatus("ثبت توضیحات اتصال ناموفق بود: $error")
+                    onStatus(
+                        "ثبت توضیحات اتصال ناموفق بود: $error"
+                    )
                 }
 
                 override fun onCreateSuccess(
@@ -416,11 +497,16 @@ class WebRtcPeerSession(
 
     @Synchronized
     fun stop() {
+        stopped = true
+
         signaling?.release()
         signaling = null
 
         remoteDescriptionReady = false
-        pendingIceCandidates.clear()
+
+        synchronized(pendingIceCandidates) {
+            pendingIceCandidates.clear()
+        }
 
         try {
             peerConnection?.close()
