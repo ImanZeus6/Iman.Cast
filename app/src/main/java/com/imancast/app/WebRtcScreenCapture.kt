@@ -35,6 +35,8 @@ class WebRtcScreenCapture(
 
     companion object {
         private const val VIDEO_TRACK_ID = "IMAN_SCREEN_TRACK"
+        private const val CAPTURE_FPS = 60
+        private const val MAX_CAPTURE_DIMENSION = 1920
 
         @Volatile
         private var initialized = false
@@ -52,7 +54,6 @@ class WebRtcScreenCapture(
                         .createInitializationOptions()
 
                 PeerConnectionFactory.initialize(options)
-
                 initialized = true
             }
         }
@@ -145,11 +146,10 @@ class WebRtcScreenCapture(
             screenCapturer.startCapture(
                 dimensions.first,
                 dimensions.second,
-                30
+                CAPTURE_FPS
             )
 
             started.set(true)
-
             onReady(track)
 
         } catch (error: Exception) {
@@ -185,7 +185,6 @@ class WebRtcScreenCapture(
             )
 
             val bounds = manager.currentWindowMetrics.bounds
-
             metrics.widthPixels = bounds.width()
             metrics.heightPixels = bounds.height()
 
@@ -206,16 +205,13 @@ class WebRtcScreenCapture(
         originalWidth: Int,
         originalHeight: Int
     ): Pair<Int, Int> {
-
         require(originalWidth > 0 && originalHeight > 0) {
             "Invalid screen dimensions"
         }
 
-        val maxDimension = 1920
-
         val scale = minOf(
             1.0,
-            maxDimension.toDouble() /
+            MAX_CAPTURE_DIMENSION.toDouble() /
                 maxOf(originalWidth, originalHeight)
         )
 
