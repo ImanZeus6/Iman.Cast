@@ -16,22 +16,33 @@ import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.WindowManager
 
 class CastService : Service() {
 
-    private var mediaProjection: MediaProjection? = null
+    companion object {
+        const val ACTION_STOP =
+            "com.imancast.app.action.STOP"
+
+        private const val CHANNEL_ID = "iman_cast_capture"
+        private const val NOTIFICATION_ID = 1001
+    }
+
+    private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
 
-    private val notificationChannelId = "iman_cast_capture"
-    private val notificationId = 1001
+    private var isCapturing = false
+    private var isReleasing = false
+
+    private val handler = Handler(Looper.getMainLooper())
 
     private val projectionCallback =
         object : MediaProjection.Callback() {
-
             override fun onStop() {
                 releaseCapture()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -52,84 +63,115 @@ class CastService : Service() {
         startId: Int
     ): Int {
 
-        if (intent?.action != MainActivity.ACTION_START_SENDER) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
+        when (intent?.action) {
 
-        startCapture(intent)
+            ACTION_STOP -> {
+                stopCapture()
+                return START_NOT_STICKY
+            }
+
+            MainActivity.ACTION_START_SENDER -> {
+                if (isCapturing) {
+                    updateNotification("ضبط صفحه از قبل فعال است")
+                    return START_NOT_STICKY
+                }
+
+                startCapture(intent)
+            }
+
+            else -> {
+                stopSelf()
+            }
+        }
 
         return START_NOT_STICKY
     }
 
     private fun startCapture(intent: Intent) {
-        val notification = createNotification()
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                notificationId,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
-        } else {
-            startForeground(notificationId, notification)
-        }
-
-        val resultCode = intent.getIntExtra(
-            MainActivity.EXTRA_RESULT_CODE,
-            0
-        )
-
-        val resultData =
-            if (Build.VERSION.SDK_INT >= 33) {
-                intent.getParcelableExtra(
-                    MainActivity.EXTRA_RESULT_DATA,
-                    Intent::class.java
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                intent.getParcelableExtra(
-                    MainActivity.EXTRA_RESULT_DATA
-                )
-            }
-
-        if (resultData == null || resultCode == 0) {
-            stopSelf()
-            return
-        }
 
         try {
-            val manager = getSystemService(
-                Context.MEDIA_PROJECTION_SERVICE
-            ) as MediaProjectionManager
-
-            mediaProjection = manager.getMediaProjection(
-                resultCode,
-                resultData
+            val resultCode = intent.getIntExtra(
+                MainActivity.EXTRA_RESULT_CODE,
+                0
             )
 
-            val projection = mediaProjection ?: run {
+            val resultData =
+                if (Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableExtra(
+                        MainActivity.EXTRA_RESULT_DATA,
+                        Intent::class.java
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(
+                        MainActivity.EXTRA_RESULT_DATA
+                    )
+                }
+
+            if (resultCode != android.app.Activity.RESULT_OK ||
+                resultData == null
+            ) {
                 stopSelf()
                 return
             }
 
-            projection.registerCallback(
-                projectionCallback,
-                android.os.Handler(mainLooper)
+            startForegroundSafely()
+
+            val manager = getSystemService(
+                Context.MEDIA_PROJECTION_SERVICE
+            ) as MediaProjectionManager
+
+            projection = manager.getMediaProjection(
+                resultCode,
+                resultData
             )
 
-            startVirtualDisplay(projection)
+            val activeProjection = projection ?: run {
+                stopCapture()
+                return
+            }
 
-        } catch (exception: Exception) {
+            activeProjection.registerCallback(
+                projectionCallback,
+                handler
+            )
+
+            startScreenCapture(activeProjection)
+
+            isCapturing = true
+            updateNotification("ضبط صفحه فعال است")
+
+        } catch (e: Exception) {
+            updateNotification("شروع ضبط صفحه ناموفق بود")
             releaseCapture()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
     }
 
-    private fun startVirtualDisplay(
-        projection: MediaProjection
+    private fun startForegroundSafely() {
+        val notification = createNotification(
+            "در حال آماده‌سازی ضبط صفحه"
+        )
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            )
+        } else {
+            startForeground(
+                NOTIFICATION_ID,
+                notification
+            )
+        }
+    }
+
+    private fun startScreenCapture(
+        activeProjection: MediaProjection
     ) {
+
         val metrics = getScreenMetrics()
 
         val width = metrics.widthPixels
@@ -140,52 +182,57 @@ class CastService : Service() {
             width,
             height,
             PixelFormat.RGBA_8888,
-            2
+            3
         )
 
         imageReader?.setOnImageAvailableListener(
             { reader ->
                 try {
-                    val image = reader.acquireLatestImage()
-                    image?.close()
+                    reader.acquireLatestImage()?.close()
                 } catch (_: Exception) {
-                    // Ignore frames that are no longer available.
+                    // Ignore unavailable frames.
                 }
             },
-            android.os.Handler(mainLooper)
+            handler
         )
 
-        virtualDisplay = projection.createVirtualDisplay(
-            "IMAN-Cast-Display",
+        virtualDisplay = activeProjection.createVirtualDisplay(
+            "IMAN-Cast",
             width,
             height,
             density,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             imageReader?.surface,
             null,
-            null
+            handler
         )
+
+        if (virtualDisplay == null) {
+            throw IllegalStateException(
+                "Virtual display could not be created"
+            )
+        }
     }
 
     private fun getScreenMetrics(): DisplayMetrics {
         val metrics = DisplayMetrics()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val windowManager =
-                getSystemService(WindowManager::class.java)
-
-            val bounds = windowManager.currentWindowMetrics.bounds
+            val wm = getSystemService(WindowManager::class.java)
+            val bounds = wm.currentWindowMetrics.bounds
 
             metrics.widthPixels = bounds.width()
             metrics.heightPixels = bounds.height()
-            metrics.densityDpi = resources.displayMetrics.densityDpi
+            metrics.densityDpi =
+                resources.displayMetrics.densityDpi
         } else {
             @Suppress("DEPRECATION")
-            val windowManager =
-                getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            val wm = getSystemService(
+                Context.WINDOW_SERVICE
+            ) as WindowManager
 
             @Suppress("DEPRECATION")
-            windowManager.defaultDisplay.getRealMetrics(metrics)
+            wm.defaultDisplay.getRealMetrics(metrics)
         }
 
         return metrics
@@ -194,56 +241,98 @@ class CastService : Service() {
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
-                notificationChannelId,
-                "IMAN Cast Screen Capture",
+                CHANNEL_ID,
+                "IMAN Cast",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "اعلان فعال بودن اشتراک‌گذاری صفحه"
+                description = "وضعیت ضبط صفحه در IMAN Cast"
             }
 
-            val manager = getSystemService(
+            getSystemService(
                 NotificationManager::class.java
-            )
-
-            manager.createNotificationChannel(channel)
+            ).createNotificationChannel(channel)
         }
     }
 
-    private fun createNotification(): Notification {
-        val openAppIntent = Intent(
+    private fun createNotification(
+        message: String
+    ): Notification {
+
+        val openIntent = Intent(
             this,
             MainActivity::class.java
         )
 
-        val pendingIntent = PendingIntent.getActivity(
+        val openPendingIntent = PendingIntent.getActivity(
             this,
-            0,
-            openAppIntent,
+            10,
+            openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or
                 PendingIntent.FLAG_IMMUTABLE
         )
 
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, notificationChannelId)
-                .setContentTitle("IMAN Cast")
-                .setContentText("ضبط صفحه فعال است")
-                .setSmallIcon(android.R.drawable.presence_video_online)
-                .setContentIntent(pendingIntent)
-                .setOngoing(true)
-                .build()
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-                .setContentTitle("IMAN Cast")
-                .setContentText("ضبط صفحه فعال است")
-                .setSmallIcon(android.R.drawable.presence_video_online)
-                .setContentIntent(pendingIntent)
-                .setOngoing(true)
-                .build()
+        val stopIntent = Intent(
+            this,
+            CastService::class.java
+        ).apply {
+            action = ACTION_STOP
         }
+
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            11,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val builder =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(this, CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(this)
+            }
+
+        return builder
+            .setContentTitle("IMAN Cast")
+            .setContentText(message)
+            .setSmallIcon(
+                android.R.drawable.presence_video_online
+            )
+            .setContentIntent(openPendingIntent)
+            .setOngoing(true)
+            .addAction(
+                android.R.drawable.ic_media_pause,
+                "توقف ضبط",
+                stopPendingIntent
+            )
+            .build()
+    }
+
+    private fun updateNotification(message: String) {
+        val manager = getSystemService(
+            NotificationManager::class.java
+        )
+
+        manager.notify(
+            NOTIFICATION_ID,
+            createNotification(message)
+        )
+    }
+
+    private fun stopCapture() {
+        releaseCapture()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     private fun releaseCapture() {
+        if (isReleasing) return
+        isReleasing = true
+
+        isCapturing = false
+
         virtualDisplay?.release()
         virtualDisplay = null
 
@@ -251,9 +340,17 @@ class CastService : Service() {
         imageReader?.close()
         imageReader = null
 
-        mediaProjection?.unregisterCallback(projectionCallback)
-        mediaProjection?.stop()
-        mediaProjection = null
+        projection?.let {
+            try {
+                it.unregisterCallback(projectionCallback)
+                it.stop()
+            } catch (_: Exception) {
+                // Projection may already be stopped.
+            }
+        }
+
+        projection = null
+        isReleasing = false
     }
 
     override fun onDestroy() {
