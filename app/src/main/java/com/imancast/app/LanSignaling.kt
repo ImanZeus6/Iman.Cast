@@ -8,7 +8,7 @@ import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.Inet4Address
-import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
@@ -22,15 +22,18 @@ class LanSignaling(
     private val onConnected: () -> Unit,
     private val onMessage: (JSONObject) -> Unit,
     private val onDisconnected: () -> Unit,
-    private val onError: (String) -> Unit
+    private val onError: (String) -> Unit,
+    private val onListening: () -> Unit = {}
 ) {
 
     companion object {
         const val DEFAULT_PORT = 8988
-        private const val SOCKET_TIMEOUT = 0
+        private const val CONNECT_TIMEOUT_MS = 10000
     }
 
     private val running = AtomicBoolean(false)
+    private val released = AtomicBoolean(false)
+
     private val executor: ExecutorService =
         Executors.newCachedThreadPool()
 
@@ -49,15 +52,34 @@ class LanSignaling(
     private var reader: BufferedReader? = null
 
     fun startServer(port: Int = DEFAULT_PORT) {
+        if (released.get()) {
+            reportError("نشست شبکه قبلاً آزاد شده است")
+            return
+        }
+
         if (!running.compareAndSet(false, true)) {
-            onError("ارتباط شبکه از قبل فعال است")
+            reportError("ارتباط شبکه از قبل فعال است")
             return
         }
 
         executor.execute {
+            var server: ServerSocket? = null
+
             try {
-                val server = ServerSocket(port)
+                server = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(port))
+                }
+
+                if (!running.get()) {
+                    server.close()
+                    return@execute
+                }
+
                 serverSocket = server
+
+                // سرور اکنون واقعاً روی پورت موردنظر گوش می‌دهد.
+                onListening()
 
                 val client = server.accept()
 
@@ -68,16 +90,23 @@ class LanSignaling(
 
                 server.close()
                 serverSocket = null
+                server = null
 
                 attachSocket(client)
 
             } catch (error: Exception) {
                 if (running.get()) {
                     reportError(
-                        "خطا در ساخت سرور محلی: ${error.message}"
+                        "راه‌اندازی سرور محلی ناموفق بود: ${error.message}"
                     )
                 }
+
                 stop()
+            } finally {
+                try {
+                    server?.close()
+                } catch (_: Exception) {
+                }
             }
         }
     }
@@ -86,21 +115,31 @@ class LanSignaling(
         host: String,
         port: Int = DEFAULT_PORT
     ) {
+        if (released.get()) {
+            reportError("نشست شبکه قبلاً آزاد شده است")
+            return
+        }
+
+        if (host.isBlank()) {
+            reportError("آدرس IP معتبر نیست")
+            return
+        }
+
         if (!running.compareAndSet(false, true)) {
-            onError("ارتباط شبکه از قبل فعال است")
+            reportError("ارتباط شبکه از قبل فعال است")
             return
         }
 
         executor.execute {
             try {
-                val client = Socket()
-                client.tcpNoDelay = true
-                client.keepAlive = true
-                client.soTimeout = SOCKET_TIMEOUT
+                val client = Socket().apply {
+                    tcpNoDelay = true
+                    keepAlive = true
+                }
 
                 client.connect(
-                    java.net.InetSocketAddress(host, port),
-                    10000
+                    InetSocketAddress(host.trim(), port),
+                    CONNECT_TIMEOUT_MS
                 )
 
                 if (!running.get()) {
@@ -116,6 +155,7 @@ class LanSignaling(
                         "اتصال به گوشی فرستنده ناموفق بود: ${error.message}"
                     )
                 }
+
                 stop()
             }
         }
@@ -123,63 +163,72 @@ class LanSignaling(
 
     private fun attachSocket(client: Socket) {
         try {
+            if (!running.get()) {
+                client.close()
+                return
+            }
+
             client.tcpNoDelay = true
             client.keepAlive = true
 
             socket = client
 
-            reader = BufferedReader(
+            val input = BufferedReader(
                 InputStreamReader(
                     client.getInputStream(),
                     StandardCharsets.UTF_8
                 )
             )
 
-            writer = BufferedWriter(
+            val output = BufferedWriter(
                 OutputStreamWriter(
                     client.getOutputStream(),
                     StandardCharsets.UTF_8
                 )
             )
 
+            reader = input
+            writer = output
+
             onConnected()
 
             executor.execute {
-                readMessages()
+                readMessages(input)
             }
 
         } catch (error: Exception) {
             reportError(
-                "راه‌اندازی ارتباط ناموفق بود: ${error.message}"
+                "راه‌اندازی ارتباط شبکه ناموفق بود: ${error.message}"
             )
             stop()
         }
     }
 
-    private fun readMessages() {
+    private fun readMessages(input: BufferedReader) {
         try {
             while (running.get()) {
-                val line = reader?.readLine() ?: break
+                val line = input.readLine() ?: break
 
                 if (line.isBlank()) {
                     continue
                 }
 
                 try {
-                    val message = JSONObject(line)
-                    onMessage(message)
+                    onMessage(JSONObject(line))
                 } catch (error: Exception) {
                     reportError(
                         "پیام دریافتی معتبر نیست: ${error.message}"
                     )
                 }
             }
+
         } catch (error: IOException) {
             if (running.get()) {
                 reportError(
                     "ارتباط شبکه قطع شد: ${error.message}"
                 )
             }
+
         } finally {
             if (running.get()) {
                 stop()
@@ -190,21 +239,21 @@ class LanSignaling(
 
     fun sendMessage(message: JSONObject): Boolean {
         synchronized(writeLock) {
+            if (!running.get()) {
+                return false
+            }
+
+            val activeWriter = writer ?: return false
+
             return try {
-                val activeWriter = writer ?: return false
-
-                if (!running.get()) {
-                    return false
-                }
-
                 activeWriter.write(message.toString())
                 activeWriter.newLine()
                 activeWriter.flush()
-
                 true
+
             } catch (error: Exception) {
                 reportError(
-                    "ارسال پیام ناموفق بود: ${error.message}"
+                    "ارسال پیام شبکه ناموفق بود: ${error.message}"
                 )
                 false
             }
@@ -212,20 +261,35 @@ class LanSignaling(
     }
 
     fun isConnected(): Boolean {
+        val activeSocket = socket ?: return false
+
         return running.get() &&
-            socket?.isConnected == true &&
-            socket?.isClosed == false
+            activeSocket.isConnected &&
+            !activeSocket.isClosed
+    }
+
+    fun isListening(): Boolean {
+        val activeServer = serverSocket ?: return false
+
+        return running.get() &&
+            activeServer.isBound &&
+            !activeServer.isClosed
     }
 
     fun stop() {
         running.set(false)
+
+        try {
+            serverSocket?.close()
+        } catch (_: Exception) {
+        }
+        serverSocket = null
 
         synchronized(writeLock) {
             try {
                 writer?.close()
             } catch (_: Exception) {
             }
-
             writer = null
         }
 
@@ -233,41 +297,38 @@ class LanSignaling(
             reader?.close()
         } catch (_: Exception) {
         }
-
         reader = null
 
         try {
             socket?.close()
         } catch (_: Exception) {
         }
-
         socket = null
-
-        try {
-            serverSocket?.close()
-        } catch (_: Exception) {
-        }
-
-        serverSocket = null
     }
 
     fun release() {
+        if (!released.compareAndSet(false, true)) {
+            return
+        }
+
         stop()
         executor.shutdownNow()
     }
 
     private fun reportError(message: String) {
-        onError(message)
+        try {
+            onError(message)
+        } catch (_: Exception) {
+        }
     }
 
     fun localIpv4Addresses(): List<String> {
         val addresses = mutableListOf<String>()
 
         try {
-            val interfaces =
-                Collections.list(
-                    NetworkInterface.getNetworkInterfaces()
-                )
+            val interfaces = Collections.list(
+                NetworkInterface.getNetworkInterfaces()
+            )
 
             for (networkInterface in interfaces) {
                 if (
@@ -277,10 +338,9 @@ class LanSignaling(
                     continue
                 }
 
-                val interfaceAddresses =
-                    Collections.list(
-                        networkInterface.inetAddresses
-                    )
+                val interfaceAddresses = Collections.list(
+                    networkInterface.inetAddresses
+                )
 
                 for (address in interfaceAddresses) {
                     if (
@@ -288,13 +348,16 @@ class LanSignaling(
                         !address.isLoopbackAddress &&
                         !address.isLinkLocalAddress
                     ) {
-                        addresses.add(address.hostAddress ?: continue)
+                        addresses.add(
+                            address.hostAddress ?: continue
+                        )
                     }
                 }
             }
+
         } catch (error: Exception) {
             reportError(
-                "دریافت IP گوشی ناموفق بود: ${error.message}"
+                "دریافت IP شبکه ناموفق بود: ${error.message}"
             )
         }
 
