@@ -1,0 +1,440 @@
+
+package com.imancast.app
+
+import org.json.JSONObject
+import org.webrtc.IceCandidate
+import org.webrtc.MediaConstraints
+import org.webrtc.MediaStream
+import org.webrtc.PeerConnection
+import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpReceiver
+import org.webrtc.SdpObserver
+import org.webrtc.SessionDescription
+import org.webrtc.VideoTrack
+
+class WebRtcPeerSession(
+    private val factory: PeerConnectionFactory,
+    private val onStatus: (String) -> Unit,
+    private val onRemoteVideo: (VideoTrack) -> Unit
+) {
+
+    private var peerConnection: PeerConnection? = null
+    private var signaling: LanSignaling? = null
+    private var senderMode = false
+
+    private val pendingIceCandidates =
+        mutableListOf<IceCandidate>()
+
+    @Volatile
+    private var remoteDescriptionReady = false
+
+    @Synchronized
+    fun startSender(
+        videoTrack: VideoTrack,
+        port: Int = LanSignaling.DEFAULT_PORT
+    ) {
+        if (peerConnection != null) {
+            onStatus("اتصال قبلی هنوز فعال است")
+            return
+        }
+
+        senderMode = true
+        remoteDescriptionReady = false
+        pendingIceCandidates.clear()
+
+        if (!createPeerConnection()) {
+            return
+        }
+
+        try {
+            peerConnection!!.addTrack(
+                videoTrack,
+                listOf("IMAN_CAST_STREAM")
+            )
+        } catch (error: Exception) {
+            onStatus("افزودن تصویر به WebRTC ناموفق بود: ${error.message}")
+            stop()
+            return
+        }
+
+        signaling = createSignaling()
+
+        onStatus("سرور محلی آماده اتصال است")
+
+        signaling?.startServer(port)
+    }
+
+    @Synchronized
+    fun connectAsReceiver(
+        host: String,
+        port: Int = LanSignaling.DEFAULT_PORT
+    ) {
+        if (peerConnection != null) {
+            onStatus("اتصال قبلی هنوز فعال است")
+            return
+        }
+
+        senderMode = false
+        remoteDescriptionReady = false
+        pendingIceCandidates.clear()
+
+        if (!createPeerConnection()) {
+            return
+        }
+
+        signaling = createSignaling()
+
+        onStatus("در حال اتصال به گوشی فرستنده...")
+
+        signaling?.connect(host.trim(), port)
+    }
+
+    private fun createSignaling(): LanSignaling {
+        return LanSignaling(
+            onConnected = {
+                onStatus("ارتباط شبکه برقرار شد")
+
+                if (senderMode) {
+                    createOffer()
+                }
+            },
+            onMessage = { message ->
+                handleSignalingMessage(message)
+            },
+            onDisconnected = {
+                onStatus("ارتباط شبکه قطع شد")
+            },
+            onError = { error ->
+                onStatus(error)
+            }
+        )
+    }
+
+    private fun createPeerConnection(): Boolean {
+        return try {
+            val configuration =
+                PeerConnection.RTCConfiguration(emptyList())
+
+            val observer = object : PeerConnection.Observer {
+
+                override fun onSignalingChange(
+                    state: PeerConnection.SignalingState
+                ) {
+                    onStatus("وضعیت سیگنالینگ: $state")
+                }
+
+                override fun onIceConnectionChange(
+                    state: PeerConnection.IceConnectionState
+                ) {
+                    onStatus("وضعیت اتصال رسانه: $state")
+                }
+
+                override fun onIceConnectionReceivingChange(
+                    receiving: Boolean
+                ) {
+                }
+
+                override fun onIceGatheringChange(
+                    state: PeerConnection.IceGatheringState
+                ) {
+                }
+
+                override fun onIceCandidate(
+                    candidate: IceCandidate
+                ) {
+                    val message = JSONObject()
+                        .put("type", "ice")
+                        .put("sdpMid", candidate.sdpMid)
+                        .put("sdpMLineIndex", candidate.sdpMLineIndex)
+                        .put("candidate", candidate.sdp)
+
+                    signaling?.sendMessage(message)
+                }
+
+                override fun onIceCandidatesRemoved(
+                    candidates: Array<IceCandidate>
+                ) {
+                }
+
+                override fun onAddStream(stream: MediaStream) {
+                    stream.videoTracks.firstOrNull()?.let {
+                        onRemoteVideo(it)
+                    }
+                }
+
+                override fun onRemoveStream(stream: MediaStream) {
+                }
+
+                override fun onDataChannel(
+                    dataChannel: org.webrtc.DataChannel
+                ) {
+                }
+
+                override fun onRenegotiationNeeded() {
+                }
+
+                override fun onAddTrack(
+                    receiver: RtpReceiver,
+                    mediaStreams: Array<MediaStream>
+                ) {
+                    val track = receiver.track()
+
+                    if (track is VideoTrack) {
+                        onRemoteVideo(track)
+                    }
+                }
+            }
+
+            peerConnection = factory.createPeerConnection(
+                configuration,
+                observer
+            )
+
+            if (peerConnection == null) {
+                onStatus("ساخت PeerConnection ناموفق بود")
+                false
+            } else {
+                true
+            }
+
+        } catch (error: Exception) {
+            onStatus("خطای ساخت موتور WebRTC: ${error.message}")
+            false
+        }
+    }
+
+    private fun createOffer() {
+        val connection = peerConnection ?: return
+
+        connection.createOffer(
+            object : SdpObserver {
+
+                override fun onCreateSuccess(
+                    description: SessionDescription
+                ) {
+                    connection.setLocalDescription(
+                        object : SdpObserver {
+
+                            override fun onSetSuccess() {
+                                sendDescription(
+                                    "offer",
+                                    description.description
+                                )
+                            }
+
+                            override fun onSetFailure(error: String) {
+                                onStatus("ثبت Offer ناموفق بود: $error")
+                            }
+
+                            override fun onCreateSuccess(
+                                description: SessionDescription
+                            ) {
+                            }
+
+                            override fun onCreateFailure(error: String) {
+                            }
+                        },
+                        description
+                    )
+                }
+
+                override fun onSetSuccess() {
+                }
+
+                override fun onCreateFailure(error: String) {
+                    onStatus("ساخت Offer ناموفق بود: $error")
+                }
+
+                override fun onSetFailure(error: String) {
+                }
+            },
+            MediaConstraints()
+        )
+    }
+
+    private fun createAnswer() {
+        val connection = peerConnection ?: return
+
+        connection.createAnswer(
+            object : SdpObserver {
+
+                override fun onCreateSuccess(
+                    description: SessionDescription
+                ) {
+                    connection.setLocalDescription(
+                        object : SdpObserver {
+
+                            override fun onSetSuccess() {
+                                sendDescription(
+                                    "answer",
+                                    description.description
+                                )
+                            }
+
+                            override fun onSetFailure(error: String) {
+                                onStatus("ثبت Answer ناموفق بود: $error")
+                            }
+
+                            override fun onCreateSuccess(
+                                description: SessionDescription
+                            ) {
+                            }
+
+                            override fun onCreateFailure(error: String) {
+                            }
+                        },
+                        description
+                    )
+                }
+
+                override fun onSetSuccess() {
+                }
+
+                override fun onCreateFailure(error: String) {
+                    onStatus("ساخت Answer ناموفق بود: $error")
+                }
+
+                override fun onSetFailure(error: String) {
+                }
+            },
+            MediaConstraints()
+        )
+    }
+
+    private fun sendDescription(
+        type: String,
+        sdp: String
+    ) {
+        val message = JSONObject()
+            .put("type", type)
+            .put("sdp", sdp)
+
+        if (signaling?.sendMessage(message) == true) {
+            onStatus("$type ارسال شد")
+        } else {
+            onStatus("ارسال $type ناموفق بود")
+        }
+    }
+
+    private fun handleSignalingMessage(
+        message: JSONObject
+    ) {
+        when (message.optString("type")) {
+
+            "offer" -> {
+                if (senderMode) return
+
+                val sdp = message.optString("sdp")
+                if (sdp.isBlank()) return
+
+                setRemoteDescription(
+                    SessionDescription.Type.OFFER,
+                    sdp
+                ) {
+                    createAnswer()
+                }
+            }
+
+            "answer" -> {
+                if (!senderMode) return
+
+                val sdp = message.optString("sdp")
+                if (sdp.isBlank()) return
+
+                setRemoteDescription(
+                    SessionDescription.Type.ANSWER,
+                    sdp
+                ) {
+                    onStatus("پاسخ گوشی گیرنده دریافت شد")
+                }
+            }
+
+            "ice" -> {
+                val candidateText =
+                    message.optString("candidate")
+
+                if (candidateText.isBlank()) return
+
+                val candidate = IceCandidate(
+                    message.optString("sdpMid"),
+                    message.optInt("sdpMLineIndex"),
+                    candidateText
+                )
+
+                synchronized(pendingIceCandidates) {
+                    if (remoteDescriptionReady) {
+                        peerConnection?.addIceCandidate(candidate)
+                    } else {
+                        pendingIceCandidates.add(candidate)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun setRemoteDescription(
+        type: SessionDescription.Type,
+        sdp: String,
+        onSuccess: () -> Unit
+    ) {
+        val connection = peerConnection ?: return
+
+        val description = SessionDescription(type, sdp)
+
+        connection.setRemoteDescription(
+            object : SdpObserver {
+
+                override fun onSetSuccess() {
+                    synchronized(pendingIceCandidates) {
+                        remoteDescriptionReady = true
+
+                        pendingIceCandidates.forEach {
+                            connection.addIceCandidate(it)
+                        }
+
+                        pendingIceCandidates.clear()
+                    }
+
+                    onSuccess()
+                }
+
+                override fun onSetFailure(error: String) {
+                    onStatus("ثبت توضیحات اتصال ناموفق بود: $error")
+                }
+
+                override fun onCreateSuccess(
+                    description: SessionDescription
+                ) {
+                }
+
+                override fun onCreateFailure(error: String) {
+                }
+            },
+            description
+        )
+    }
+
+    @Synchronized
+    fun stop() {
+        signaling?.release()
+        signaling = null
+
+        remoteDescriptionReady = false
+        pendingIceCandidates.clear()
+
+        try {
+            peerConnection?.close()
+        } catch (_: Exception) {
+        }
+
+        try {
+            peerConnection?.dispose()
+        } catch (_: Exception) {
+        }
+
+        peerConnection = null
+        senderMode = false
+
+        onStatus("اتصال WebRTC متوقف شد")
+    }
+}
