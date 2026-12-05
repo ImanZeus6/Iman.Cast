@@ -28,6 +28,12 @@ class CastService : Service() {
         const val ACTION_STOP =
             "com.imancast.app.action.STOP"
 
+        const val ACTION_STATUS =
+            "com.imancast.app.action.STATUS"
+
+        const val EXTRA_ACTIVE = "capture_active"
+        const val EXTRA_MESSAGE = "capture_message"
+
         private const val CHANNEL_ID = "iman_cast_capture"
         private const val NOTIFICATION_ID = 1001
     }
@@ -35,7 +41,6 @@ class CastService : Service() {
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
-
     private var isCapturing = false
     private var isReleasing = false
 
@@ -45,6 +50,7 @@ class CastService : Service() {
         object : MediaProjection.Callback() {
             override fun onStop() {
                 releaseCapture()
+                notifyStatus(false, "ضبط صفحه توسط اندروید متوقف شد")
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -64,31 +70,27 @@ class CastService : Service() {
     ): Int {
 
         when (intent?.action) {
-
             ACTION_STOP -> {
                 stopCapture()
-                return START_NOT_STICKY
             }
 
             MainActivity.ACTION_START_SENDER -> {
                 if (isCapturing) {
-                    updateNotification("ضبط صفحه از قبل فعال است")
+                    updateNotification("ضبط صفحه فعال است")
+                    notifyStatus(true, "ضبط صفحه فعال است")
                     return START_NOT_STICKY
                 }
 
                 startCapture(intent)
             }
 
-            else -> {
-                stopSelf()
-            }
+            else -> stopSelf()
         }
 
         return START_NOT_STICKY
     }
 
     private fun startCapture(intent: Intent) {
-
         try {
             val resultCode = intent.getIntExtra(
                 MainActivity.EXTRA_RESULT_CODE,
@@ -111,6 +113,7 @@ class CastService : Service() {
             if (resultCode != android.app.Activity.RESULT_OK ||
                 resultData == null
             ) {
+                notifyStatus(false, "اطلاعات مجوز ضبط معتبر نیست")
                 stopSelf()
                 return
             }
@@ -126,10 +129,10 @@ class CastService : Service() {
                 resultData
             )
 
-            val activeProjection = projection ?: run {
-                stopCapture()
-                return
-            }
+            val activeProjection = projection
+                ?: throw IllegalStateException(
+                    "MediaProjection ساخته نشد"
+                )
 
             activeProjection.registerCallback(
                 projectionCallback,
@@ -140,10 +143,14 @@ class CastService : Service() {
 
             isCapturing = true
             updateNotification("ضبط صفحه فعال است")
+            notifyStatus(true, "ضبط صفحه با موفقیت شروع شد")
 
         } catch (e: Exception) {
-            updateNotification("شروع ضبط صفحه ناموفق بود")
             releaseCapture()
+            notifyStatus(
+                false,
+                "خطا در شروع ضبط: ${e.message ?: "خطای نامشخص"}"
+            )
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
@@ -171,16 +178,11 @@ class CastService : Service() {
     private fun startScreenCapture(
         activeProjection: MediaProjection
     ) {
-
         val metrics = getScreenMetrics()
 
-        val width = metrics.widthPixels
-        val height = metrics.heightPixels
-        val density = metrics.densityDpi
-
         imageReader = ImageReader.newInstance(
-            width,
-            height,
+            metrics.widthPixels,
+            metrics.heightPixels,
             PixelFormat.RGBA_8888,
             3
         )
@@ -190,7 +192,6 @@ class CastService : Service() {
                 try {
                     reader.acquireLatestImage()?.close()
                 } catch (_: Exception) {
-                    // Ignore unavailable frames.
                 }
             },
             handler
@@ -198,9 +199,9 @@ class CastService : Service() {
 
         virtualDisplay = activeProjection.createVirtualDisplay(
             "IMAN-Cast",
-            width,
-            height,
-            density,
+            metrics.widthPixels,
+            metrics.heightPixels,
+            metrics.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             imageReader?.surface,
             null,
@@ -209,7 +210,7 @@ class CastService : Service() {
 
         if (virtualDisplay == null) {
             throw IllegalStateException(
-                "Virtual display could not be created"
+                "ساخت نمایشگر مجازی ناموفق بود"
             )
         }
     }
@@ -238,6 +239,19 @@ class CastService : Service() {
         return metrics
     }
 
+    private fun notifyStatus(
+        active: Boolean,
+        message: String
+    ) {
+        val intent = Intent(ACTION_STATUS).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_ACTIVE, active)
+            putExtra(EXTRA_MESSAGE, message)
+        }
+
+        sendBroadcast(intent)
+    }
+
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
@@ -245,7 +259,7 @@ class CastService : Service() {
                 "IMAN Cast",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "وضعیت ضبط صفحه در IMAN Cast"
+                description = "وضعیت ضبط صفحه"
             }
 
             getSystemService(
@@ -257,7 +271,6 @@ class CastService : Service() {
     private fun createNotification(
         message: String
     ): Notification {
-
         val openIntent = Intent(
             this,
             MainActivity::class.java
@@ -311,11 +324,9 @@ class CastService : Service() {
     }
 
     private fun updateNotification(message: String) {
-        val manager = getSystemService(
+        getSystemService(
             NotificationManager::class.java
-        )
-
-        manager.notify(
+        ).notify(
             NOTIFICATION_ID,
             createNotification(message)
         )
@@ -323,6 +334,7 @@ class CastService : Service() {
 
     private fun stopCapture() {
         releaseCapture()
+        notifyStatus(false, "ضبط صفحه متوقف شد")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -330,7 +342,6 @@ class CastService : Service() {
     private fun releaseCapture() {
         if (isReleasing) return
         isReleasing = true
-
         isCapturing = false
 
         virtualDisplay?.release()
@@ -345,7 +356,6 @@ class CastService : Service() {
                 it.unregisterCallback(projectionCallback)
                 it.stop()
             } catch (_: Exception) {
-                // Projection may already be stopped.
             }
         }
 
