@@ -1,17 +1,19 @@
-
 package com.imancast.app
 
+import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import org.webrtc.VideoTrack
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.util.Collections
 
 class CastService : Service() {
 
@@ -28,6 +30,7 @@ class CastService : Service() {
 
     private var screenCapture: WebRtcScreenCapture? = null
     private var screenTrack: VideoTrack? = null
+    private var peerSession: WebRtcPeerSession? = null
     private var isCapturing = false
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -50,7 +53,7 @@ class CastService : Service() {
                 if (!isCapturing) {
                     startCapture(intent)
                 } else {
-                    notifyStatus(true, "ضبط صفحه فعال است")
+                    notifyStatus(true, "ارسال تصویر فعال است")
                 }
             }
 
@@ -81,7 +84,7 @@ class CastService : Service() {
                 }
 
             if (
-                resultCode != android.app.Activity.RESULT_OK ||
+                resultCode != Activity.RESULT_OK ||
                 permissionData == null
             ) {
                 throw IllegalStateException(
@@ -107,28 +110,95 @@ class CastService : Service() {
                 screenTrack = track
             }
 
+            val factory = capture.getPeerConnectionFactory()
+            val track = screenTrack
+                ?: throw IllegalStateException(
+                    "مسیر تصویر WebRTC آماده نیست"
+                )
+
+            val session = WebRtcPeerSession(
+                factory = factory,
+                onStatus = { message ->
+                    notifyStatus(
+                        isCapturing,
+                        message
+                    )
+                    updateNotification(message)
+                },
+                onRemoteVideo = {
+                    // این گوشی در نقش فرستنده است.
+                }
+            )
+
+            peerSession = session
+
+            session.startSender(track)
+
             isCapturing = true
 
-            updateNotification(
-                "موتور ضبط تصویر WebRTC فعال است"
-            )
+            val addresses = getLocalIpv4Addresses()
 
-            notifyStatus(
-                true,
-                "ضبط تصویر WebRTC شروع شد"
-            )
+            val addressText = if (addresses.isNotEmpty()) {
+                addresses.joinToString(" ، ")
+            } else {
+                "IP شبکه پیدا نشد؛ اتصال Wi-Fi را بررسی کن"
+            }
+
+            val message =
+                "سرور اتصال در حال راه‌اندازی است. IP: $addressText | Port: 8988"
+
+            updateNotification("آماده اتصال گوشی گیرنده")
+            notifyStatus(true, message)
 
         } catch (error: Exception) {
             stopCapture()
 
             notifyStatus(
                 false,
-                "خطا در شروع ضبط: ${error.message}"
+                "خطا در شروع ارسال: ${error.message}"
             )
 
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
+    }
+
+    private fun getLocalIpv4Addresses(): List<String> {
+        val addresses = mutableListOf<String>()
+
+        try {
+            val interfaces = Collections.list(
+                NetworkInterface.getNetworkInterfaces()
+            )
+
+            for (networkInterface in interfaces) {
+                if (
+                    !networkInterface.isUp ||
+                    networkInterface.isLoopback
+                ) {
+                    continue
+                }
+
+                val interfaceAddresses = Collections.list(
+                    networkInterface.inetAddresses
+                )
+
+                for (address in interfaceAddresses) {
+                    if (
+                        address is Inet4Address &&
+                        !address.isLoopbackAddress &&
+                        !address.isLinkLocalAddress
+                    ) {
+                        addresses.add(
+                            address.hostAddress ?: continue
+                        )
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        return addresses.distinct()
     }
 
     private fun startForegroundSafely() {
@@ -151,12 +221,22 @@ class CastService : Service() {
     }
 
     private fun stopCapture() {
-        if (!isCapturing && screenCapture == null) {
+        if (
+            !isCapturing &&
+            screenCapture == null &&
+            peerSession == null
+        ) {
             return
         }
 
         isCapturing = false
 
+        try {
+            peerSession?.stop()
+        } catch (_: Exception) {
+        }
+
+        peerSession = null
         screenTrack = null
 
         try {
@@ -168,7 +248,7 @@ class CastService : Service() {
 
         notifyStatus(
             false,
-            "ضبط صفحه متوقف شد"
+            "ارسال تصویر و ارتباط شبکه متوقف شد"
         )
 
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -196,7 +276,8 @@ class CastService : Service() {
                 NotificationManager.IMPORTANCE_LOW
             )
 
-            channel.description = "وضعیت اشتراک‌گذاری تصویر"
+            channel.description =
+                "وضعیت اشتراک‌گذاری تصویر"
 
             getSystemService(
                 NotificationManager::class.java
@@ -271,12 +352,19 @@ class CastService : Service() {
 
     override fun onDestroy() {
         try {
+            peerSession?.stop()
+        } catch (_: Exception) {
+        }
+
+        peerSession = null
+        screenTrack = null
+
+        try {
             screenCapture?.stop()
         } catch (_: Exception) {
         }
 
         screenCapture = null
-        screenTrack = null
         isCapturing = false
 
         super.onDestroy()
