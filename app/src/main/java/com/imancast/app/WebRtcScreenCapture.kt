@@ -142,6 +142,22 @@ class WebRtcScreenCapture(
         }
     }
 
+    @Synchronized
+    fun getPeerConnectionFactory(): PeerConnectionFactory {
+        return factory
+            ?: throw IllegalStateException(
+                "WebRTC factory is not initialized"
+            )
+    }
+
+    @Synchronized
+    fun getVideoTrack(): VideoTrack {
+        return videoTrack
+            ?: throw IllegalStateException(
+                "Screen video track is not available"
+            )
+    }
+
     private fun getScreenMetrics(): DisplayMetrics {
         val metrics = DisplayMetrics()
 
