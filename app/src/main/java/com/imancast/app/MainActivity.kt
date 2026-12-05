@@ -1,3 +1,4 @@
+
 package com.imancast.app
 
 import android.app.Activity
@@ -183,7 +184,7 @@ class MainActivity : ComponentActivity() {
             setTextColor(Color.WHITE)
             textSize = 15f
             inputType = InputType.TYPE_CLASS_TEXT
-            singleLine = true
+            setSingleLine(true)
             setPadding(dp(12), dp(8), dp(12), dp(8))
             setBackgroundColor(Color.rgb(35, 43, 58))
         }
@@ -242,10 +243,7 @@ class MainActivity : ComponentActivity() {
             receiverStopButton,
             marginParams(bottom = 10)
         )
-        root.addView(
-            statusText,
-            marginParams(bottom = 10)
-        )
+        root.addView(statusText, marginParams(bottom = 10))
 
         root.addView(
             videoRenderer,
