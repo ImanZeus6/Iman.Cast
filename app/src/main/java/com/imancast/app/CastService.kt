@@ -1,3 +1,4 @@
+
 package com.imancast.app
 
 import android.app.Activity
@@ -45,7 +46,6 @@ class CastService : Service() {
         flags: Int,
         startId: Int
     ): Int {
-
         when (intent?.action) {
             ACTION_STOP -> stopCapture()
 
@@ -94,6 +94,11 @@ class CastService : Service() {
 
             startForegroundSafely()
 
+            notifyStatus(
+                false,
+                "در حال راه‌اندازی ضبط صفحه..."
+            )
+
             val capture = WebRtcScreenCapture(
                 applicationContext
             ) {
@@ -111,6 +116,7 @@ class CastService : Service() {
             }
 
             val factory = capture.getPeerConnectionFactory()
+
             val track = screenTrack
                 ?: throw IllegalStateException(
                     "مسیر تصویر WebRTC آماده نیست"
@@ -119,11 +125,25 @@ class CastService : Service() {
             val session = WebRtcPeerSession(
                 factory = factory,
                 onStatus = { message ->
-                    notifyStatus(
-                        isCapturing,
-                        message
-                    )
-                    updateNotification(message)
+                    if (message.startsWith("سرور واقعاً آماده است")) {
+                        val addresses = getLocalIpv4Addresses()
+
+                        val addressText =
+                            if (addresses.isNotEmpty()) {
+                                addresses.joinToString(" ، ")
+                            } else {
+                                "IP پیدا نشد؛ Wi-Fi یا هات‌اسپات را بررسی کن"
+                            }
+
+                        val readyMessage =
+                            "سرور آماده اتصال است. IP: $addressText | Port: 8988"
+
+                        notifyStatus(true, readyMessage)
+                        updateNotification(readyMessage)
+                    } else {
+                        notifyStatus(isCapturing, message)
+                        updateNotification(message)
+                    }
                 },
                 onRemoteVideo = {
                     // این گوشی در نقش فرستنده است.
@@ -132,23 +152,19 @@ class CastService : Service() {
 
             peerSession = session
 
-            session.startSender(track)
-
+            // وضعیت فعال پیش از شروع عملیات شبکه ثبت می‌شود.
             isCapturing = true
 
-            val addresses = getLocalIpv4Addresses()
+            notifyStatus(
+                true,
+                "در حال باز کردن سرور ارتباط محلی..."
+            )
 
-            val addressText = if (addresses.isNotEmpty()) {
-                addresses.joinToString(" ، ")
-            } else {
-                "IP شبکه پیدا نشد؛ اتصال Wi-Fi را بررسی کن"
-            }
+            updateNotification(
+                "در حال آماده‌سازی اتصال محلی"
+            )
 
-            val message =
-                "سرور اتصال در حال راه‌اندازی است. IP: $addressText | Port: 8988"
-
-            updateNotification("آماده اتصال گوشی گیرنده")
-            notifyStatus(true, message)
+            session.startSender(track)
 
         } catch (error: Exception) {
             stopCapture()
@@ -288,7 +304,6 @@ class CastService : Service() {
     private fun createNotification(
         message: String
     ): Notification {
-
         val openIntent = Intent(
             this,
             MainActivity::class.java
